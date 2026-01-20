@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Shipper Map – Quản lý điểm giao hàng</title>
+
+  <!-- CSS riêng -->
+  <link rel="stylesheet" href="./style.css">
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+</head>
+<body>
+
+<div id="app">
+  <!-- MAP -->
+  <div id="map"></div>
+
+  <!-- nút vị trí chính -->
+  <button class="map-btn" onclick="centerToMe()">📍 Vị trí của tôi</button>
+  <div id="distanceBox" class="distance-box"></div>
+
+  <!-- PANEL -->
+  <div id="panel">
+    <header>
+      <span>🚚 Shipper Map</span>
+      <!-- nút vị trí nhỏ -->
+      <button onclick="centerToMe()" style="
+        padding:2px 6px;
+        font-size:12px;
+        border-radius:6px;
+        border:1px solid #ccc;
+        background:rgba(255,255,255,0.8);
+      ">📍</button>
+    </header>
+
+    <div class="content">
+      <!-- LEFT -->
+      <div class="left">
+        <input id="customer" placeholder="👤 Tên khách" />
+        <input id="phone" placeholder="📞 Số điện thoại" />
+        <textarea id="note" placeholder="📝 Ghi chú"></textarea>
+        <input id="address" placeholder="📍 Click bản đồ để lấy vị trí" readonly />
+        <select id="folder"></select>
+        <button onclick="addLocation()">➕ Lưu địa điểm</button>
+
+        <hr>
+
+        <input id="search" placeholder="🔍 Tìm tên hoặc SĐT" oninput="searchLocation()" />
+        <div id="searchSuggest"></div>
+
+        <hr>
+
+        <button onclick="exportData()">⬇️ Xuất dữ liệu</button>
+        <input type="file" id="importFile" accept=".shippermap.json" />
+        <div style="display:flex;gap:6px">
+          <button onclick="confirmImport()" style="background:#198754">Nhập</button>
+          <button onclick="cancelImport()" style="background:#6c757d">Huỷ</button>
+        </div>
+
+        <hr>
+
+        <input id="newFolder" placeholder="📂 Khu vực mới" />
+        <button onclick="addFolder()">➕ Thêm khu vực</button>
+        <div id="folderList"></div>
+      </div>
+
+      <!-- RIGHT -->
+      <div class="right">
+        <details open>
+          <summary>🗑️ Thùng rác</summary>
+          <div id="trashList"></div>
+        </details>
+        <hr>
+        <div id="locationList"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ===== MAP ===== */
+const map = L.map('map').setView([10.7769, 106.7009], 15);
+L.tileLayer(
+  'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+  { maxZoom: 20 }
+).addTo(map);
+
+let myPosition=null,myMarker=null,activeTarget=null;
+let routeLine=L.polyline([],{color:'red',dashArray:'6,6'}).addTo(map);
+
+/* ===== GPS ===== */
+if(navigator.geolocation){
+  navigator.geolocation.watchPosition(pos=>{
+    myPosition=[pos.coords.latitude,pos.coords.longitude];
+    if(!myMarker){
+      myMarker=L.marker(myPosition).addTo(map);
+      map.setView(myPosition,16);
+    }else{
+      myMarker.setLatLng(myPosition);
+    }
+    if(activeTarget) drawRoute();
+  });
+}
+
+function centerToMe(){
+  if(myPosition) map.setView(myPosition,18);
+  else alert('Chưa lấy được vị trí');
+}
+
+/* ===== CLICK MAP ===== */
+let tempLatLng=null;
+map.on('click',e=>{
+  tempLatLng=e.latlng;
+  address.value=`${e.latlng.lat.toFixed(6)}, ${e.latlng.lng.toFixed(6)}`;
+  customer.value=phone.value=note.value='';
+});
+
+/* ===== DATA ===== */
+let folders=JSON.parse(localStorage.getItem('folders')||'["Mặc định"]');
+let locations=JSON.parse(localStorage.getItem('locations')||'[]');
+let trash=JSON.parse(localStorage.getItem('trash')||'[]');
+let markers=[];
+
+function save(){
+  localStorage.setItem('folders',JSON.stringify(folders));
+  localStorage.setItem('locations',JSON.stringify(locations));
+  localStorage.setItem('trash',JSON.stringify(trash));
+}
+
+/* ===== FOLDER ===== */
+function renderFolders(){
+  folder.innerHTML='';
+  folderList.innerHTML='';
+  folders.forEach(f=>{
+    folder.innerHTML+=`<option>${f}</option>`;
+    const d=document.createElement('div');
+    d.textContent='📂 '+f;
+    if(f!=='Mặc định'){
+      const x=document.createElement('span');
+      x.textContent=' ❌';
+      x.onclick=e=>{e.stopPropagation();deleteFolder(f);};
+      d.appendChild(x);
+    }
+    d.onclick=()=>filterByFolder(f);
+    folderList.appendChild(d);
+  });
+}
+
+function addFolder(){
+  const n=newFolder.value.trim();
+  if(n && !folders.includes(n)){
+    folders.push(n);
+    save();
+    renderFolders();
+  }
+  newFolder.value='';
+}
+
+function deleteFolder(name){
+  if(!confirm('⚠️ Xoá khu vực này?')) return;
+  if(!confirm('❗ Xác nhận lần cuối')) return;
+  trash.push({type:'folder',name});
+  folders=folders.filter(f=>f!==name);
+  save();
+  renderFolders();
+  renderLocations();
+  renderTrash();
+}
+
+/* ===== LOCATION ===== */
+function addLocation(){
+  if(!tempLatLng) return alert('Chọn vị trí trên bản đồ');
+  locations.push({
+    id:Date.now(),
+    customer:customer.value,
+    phone:phone.value,
+    note:note.value,
+    folder:folder.value,
+    lat:tempLatLng.lat,
+    lng:tempLatLng.lng
+  });
+  save();
+  renderLocations();
+  tempLatLng=null;
+  address.value='';
+}
+
+function renderLocations(list=locations){
+  markers.forEach(m=>map.removeLayer(m));
+  markers=[];
+  locationList.innerHTML='';
+  list.forEach(l=>{
+    const m=L.marker([l.lat,l.lng]).addTo(map)
+      .bindTooltip(l.customer+'<br>'+l.phone,{direction:'top'});
+    markers.push(m);
+
+    const d=document.createElement('div');
+    d.className='location-item';
+    d.innerHTML=`<b>${l.customer}</b><br>${l.phone}`;
+
+    d.onclick=()=>{
+      activeTarget=[l.lat,l.lng];
+      map.setView(activeTarget,17);
+      drawRoute();
+    };
+
+    const del=document.createElement('button');
+    del.textContent='🗑️ Xoá';
+    del.style.background='#dc3545';
+    del.onclick=e=>{
+      e.stopPropagation();
+      if(!confirm('Xoá địa điểm này?')) return;
+      trash.push(l);
+      locations=locations.filter(x=>x.id!==l.id);
+      save();
+      renderLocations();
+      renderTrash();
+    };
+
+    d.appendChild(document.createElement('br'));
+    d.appendChild(del);
+    locationList.appendChild(d);
+  });
+}
+
+function filterByFolder(f){
+  renderLocations(locations.filter(l=>l.folder===f));
+}
+
+/* ===== ROUTE ===== */
+function drawRoute(){
+  if(!myPosition||!activeTarget) return;
+  routeLine.setLatLngs([myPosition,activeTarget]);
+  const d=map.distance(myPosition,activeTarget);
+  distanceBox.textContent=d<1000?`Còn ${Math.round(d)} m`:`Còn ${(d/1000).toFixed(2)} km`;
+  distanceBox.style.display='block';
+}
+
+/* ===== SEARCH ===== */
+function searchLocation(){
+  const q=search.value.toLowerCase();
+  searchSuggest.innerHTML='';
+  if(!q){renderLocations();return;}
+  const r=locations.filter(l=>l.customer.toLowerCase().includes(q)||l.phone.includes(q));
+  renderLocations(r);
+  r.forEach(l=>{
+    const d=document.createElement('div');
+    d.textContent=l.customer+' - '+l.phone;
+    d.onclick=()=>{
+      activeTarget=[l.lat,l.lng];
+      map.setView(activeTarget,17);
+      drawRoute();
+    };
+    searchSuggest.appendChild(d);
+  });
+}
+
+/* ===== TRASH ===== */
+function renderTrash(){
+  trashList.innerHTML='';
+  trash.forEach((t,i)=>{
+    const d=document.createElement('div');
+    d.className='location-item';
+    d.textContent=t.customer||t.name||'';
+
+    const r=document.createElement('button');
+    r.textContent='Khôi phục';
+    r.onclick=()=>{
+      if(t.type==='folder') folders.push(t.name);
+      else locations.push(t);
+      trash.splice(i,1);
+      save();
+      renderFolders();
+      renderLocations();
+      renderTrash();
+    };
+
+    const del=document.createElement('button');
+    del.textContent='Xoá luôn';
+    del.style.background='#dc3545';
+    del.onclick=()=>{
+      trash.splice(i,1);
+      save();
+      renderTrash();
+    };
+
+    d.appendChild(r);
+    d.appendChild(del);
+    trashList.appendChild(d);
+  });
+}
+
+/* ===== EXPORT / IMPORT ===== */
+function exportData(){
+  const blob=new Blob([JSON.stringify({folders,locations,trash})],{type:'application/json'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download='shippermap_backup.shippermap.json';
+  a.click();
+}
+
+let pendingImportFile=null;
+importFile.onchange=e=>pendingImportFile=e.target.files[0];
+
+function confirmImport(){
+  if(!pendingImportFile) return alert('Chưa chọn file');
+  const r=new FileReader();
+  r.onload=e=>{
+    try{
+      const d=JSON.parse(e.target.result);
+      if(!confirm('Ghi đè dữ liệu hiện tại?')) return;
+      folders=d.folders||[];
+      locations=d.locations||[];
+      trash=d.trash||[];
+      save();
+      renderFolders();
+      renderLocations();
+      renderTrash();
+      pendingImportFile=null;
+      importFile.value='';
+    }catch{
+      alert('File không hợp lệ');
+    }
+  };
+  r.readAsText(pendingImportFile);
+}
+
+function cancelImport(){
+  pendingImportFile=null;
+  importFile.value='';
+}
+
+renderFolders();
+renderLocations();
+renderTrash();
+</script>
+
+</body>
+</html>
